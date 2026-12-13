@@ -73,6 +73,62 @@ final class DatabasePoolCoroutineTest extends TestCase
         $this->assertNotSame($first, $second);
     }
 
+    public function testPoolSizeMustBePositive(): void
+    {
+        $this->expectException(RuntimeException::class);
+        $this->expectExceptionMessage('Database pool size must be at least 1.');
+
+        new DatabasePool($this->config, 0);
+    }
+
+    public function testIdleConnectionIsReusedAfterCoroutineEnds(): void
+    {
+        $pool = new DatabasePool($this->config, 1);
+        $first = null;
+        $second = null;
+
+        Coroutine\run(function () use ($pool, &$first): void {
+            $first = $pool->getDatabase('local');
+        });
+
+        Coroutine\run(function () use ($pool, &$second): void {
+            $second = $pool->getDatabase('local');
+        });
+
+        $this->assertSame($first, $second);
+    }
+
+    public function testReconnectInCoroutineReplacesConnection(): void
+    {
+        $pool = new DatabasePool($this->config, 2);
+        $first = null;
+        $reconnected = null;
+
+        Coroutine\run(function () use ($pool, &$first, &$reconnected): void {
+            $first = $pool->getDatabase('local');
+            $reconnected = $pool->getDatabase('local', true);
+        });
+
+        $this->assertNotSame($first, $reconnected);
+    }
+
+    public function testReleaseRollsBackOpenTransaction(): void
+    {
+        $pool = new DatabasePool($this->config, 1);
+        $inTransaction = null;
+
+        Coroutine\run(function () use ($pool): void {
+            $database = $pool->getDatabase('local');
+            $database->pdo->beginTransaction();
+        });
+
+        Coroutine\run(function () use ($pool, &$inTransaction): void {
+            $inTransaction = $pool->getDatabase('local')->pdo->inTransaction();
+        });
+
+        $this->assertFalse($inTransaction);
+    }
+
     public function testPoolExhaustionThrows(): void
     {
         $pool = new DatabasePool($this->config, 1);

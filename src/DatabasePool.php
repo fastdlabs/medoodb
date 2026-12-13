@@ -61,8 +61,9 @@ class DatabasePool
         $slot = 'fastd.medoodb.' . $key;
 
         if ($reconnect && isset($context[$slot])) {
-            $this->release($key, $context[$slot]);
+            $database = $context[$slot];
             unset($context[$slot]);
+            $this->discard($key, $database);
         }
 
         if (isset($context[$slot])) {
@@ -117,13 +118,25 @@ class DatabasePool
                 $database->pdo->rollBack();
             }
         } catch (Throwable) {
-            // A connection that cannot be reset is discarded by the caller.
-            $this->connectionCount[$key]--;
+            $this->discard($key, $database);
 
             return;
         }
 
         $this->idle[$key][] = $database;
+    }
+
+    private function discard(string $key, Database $database): void
+    {
+        $this->connectionCount[$key]--;
+
+        try {
+            if ($database->pdo->inTransaction()) {
+                $database->pdo->rollBack();
+            }
+        } catch (Throwable) {
+            // The connection is already unusable; dropping it is enough.
+        }
     }
 
     /**
