@@ -5,24 +5,145 @@ declare(strict_types=1);
 namespace FastD\MedooDB;
 
 use RuntimeException;
+use Throwable;
 
 class DatabasePool
 {
+    /**
+     * @var array<string, Database> process-wide connections used outside coroutines
+     */
     protected array $connections = [];
 
-    public function __construct(protected array $config)
+    /**
+     * @var array<string, list<Database>> idle coroutine connections
+     */
+    protected array $idle = [];
+
+    /**
+     * @var array<string, int> connections created per database key
+     */
+    protected array $connectionCount = [];
+
+    public function __construct(protected array $config, protected int $maxConnections = 20)
     {
+        if ($this->maxConnections < 1) {
+            throw new RuntimeException('Database pool size must be at least 1.');
+        }
     }
 
     public function getDatabase(string $key, bool $reconnect = false): Database
     {
+        if (!isset($this->config[$key])) {
+            throw new RuntimeException(sprintf('No set "%s" database', $key));
+        }
+
+        if ($this->inCoroutine()) {
+            return $this->coroutineDatabase($key, $reconnect);
+        }
+
         if ($reconnect || !isset($this->connections[$key])) {
-            if (!isset($this->config[$key])) {
-                throw new RuntimeException(sprintf('No set "%s" database', $key));
-            }
             $this->connections[$key] = $this->connect($this->config[$key]);
         }
+
         return $this->connections[$key];
+    }
+
+    /**
+     * Acquire one connection for the current coroutine.
+     *
+     * The connection is stored in the coroutine context, so interleaved
+     * requests never share a PDO handle, transaction, or lastInsertId state.
+     */
+    private function coroutineDatabase(string $key, bool $reconnect): Database
+    {
+        $coroutine = $this->coroutineClass();
+        $context = $coroutine::getContext();
+        $slot = 'fastd.medoodb.' . $key;
+
+        if ($reconnect && isset($context[$slot])) {
+            $this->release($key, $context[$slot]);
+            unset($context[$slot]);
+        }
+
+        if (isset($context[$slot])) {
+            return $context[$slot];
+        }
+
+        $database = $this->acquire($key);
+        $context[$slot] = $database;
+
+        $coroutine::defer(function () use ($context, $slot, $key, $database): void {
+            if (!isset($context[$slot])) {
+                return;
+            }
+
+            unset($context[$slot]);
+            $this->release($key, $database);
+        });
+
+        return $database;
+    }
+
+    private function acquire(string $key): Database
+    {
+        if (!empty($this->idle[$key])) {
+            return array_pop($this->idle[$key]);
+        }
+
+        $count = $this->connectionCount[$key] ?? 0;
+
+        if ($count >= $this->maxConnections) {
+            throw new RuntimeException(sprintf(
+                'Database pool "%s" exhausted; max connections: %d.',
+                $key,
+                $this->maxConnections
+            ));
+        }
+
+        $this->connectionCount[$key] = $count + 1;
+
+        try {
+            return $this->connect($this->config[$key]);
+        } catch (Throwable $throwable) {
+            $this->connectionCount[$key]--;
+            throw $throwable;
+        }
+    }
+
+    private function release(string $key, Database $database): void
+    {
+        try {
+            if ($database->pdo->inTransaction()) {
+                $database->pdo->rollBack();
+            }
+        } catch (Throwable) {
+            // A connection that cannot be reset is discarded by the caller.
+            $this->connectionCount[$key]--;
+
+            return;
+        }
+
+        $this->idle[$key][] = $database;
+    }
+
+    /**
+     * Whether the current execution is inside a Swoole coroutine.
+     */
+    private function inCoroutine(): bool
+    {
+        $coroutine = $this->coroutineClass();
+
+        return $coroutine !== null && $coroutine::getCid() > 0;
+    }
+
+    /**
+     * Resolve Swoole Coroutine without making it a hard dependency.
+     *
+     * @return class-string|null
+     */
+    private function coroutineClass(): ?string
+    {
+        return class_exists('Swoole\\Coroutine') ? 'Swoole\\Coroutine' : null;
     }
 
     protected function connect(array $config): Database
@@ -31,7 +152,7 @@ class DatabasePool
         if (isset($config['type'])) {
             return new Database($config);
         }
-        
+
         // 原有的 MySQL 配置格式
         return new Database([
             'type'      => $config['adapter'] ?? 'mysql',
