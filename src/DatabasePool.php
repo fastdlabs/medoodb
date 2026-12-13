@@ -87,8 +87,14 @@ class DatabasePool
 
     private function acquire(string $key): Database
     {
-        if (!empty($this->idle[$key])) {
-            return array_pop($this->idle[$key]);
+        while (!empty($this->idle[$key])) {
+            $database = array_pop($this->idle[$key]);
+
+            if ($this->isHealthy($database)) {
+                return $database;
+            }
+
+            $this->discard($key, $database);
         }
 
         $count = $this->connectionCount[$key] ?? 0;
@@ -124,6 +130,20 @@ class DatabasePool
         }
 
         $this->idle[$key][] = $database;
+    }
+
+    private function isHealthy(Database $database): bool
+    {
+        try {
+            $statement = $database->pdo->query('SELECT 1');
+            if ($statement !== false) {
+                $statement->closeCursor();
+            }
+
+            return true;
+        } catch (Throwable) {
+            return false;
+        }
     }
 
     private function discard(string $key, Database $database): void
