@@ -12,7 +12,10 @@ class BootedEventListener extends EventListener
     public function process(object $event): void
     {
         if (container()->getRuntime() == 'swoole') {
-            container()->get('medoodb')->initConnections();
+            // Swoole connections are acquired lazily per coroutine and returned
+            // through Coroutine::defer(); preconnecting here would create a
+            // process-wide PDO shared by every request.
+            return;
         }
     }
 
